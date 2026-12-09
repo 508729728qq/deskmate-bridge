@@ -209,11 +209,6 @@ async function speakOnce(ctx, body, signal, meter) {
       message: finishReason?.kind === 'max-tokens' ? '输出达到上限' : '模型未返回文本',
     }
   }
-  // 说话这条路也是钱：自带调用的用量直接进计量（无会话，走 session/event 收不到）
-  try {
-    const b = bucketsFromUsage(usage)
-    if (meter && b) meter.bill({ sessionId: '', provider, model, buckets: b, at: Date.now() })
-  } catch { /* 计量失败不影响说话 */ }
   return {
     ok: true,
     text,
@@ -660,25 +655,39 @@ export function apply(ctx, config) {
   let speak = null
   const appData = process.env.APPDATA
 
-  // ── 用量与话费：会话事件入账 → 汇总推给宠物 → 超额让宠物播报 ──
+  // ── 用量与话费：llm/stream 中间件入账 → 汇总推给宠物 → 超额让宠物播报 ──
+  // 用 llm/stream（而非 session/event）作为唯一计费口：会话内调用、后台辅助调用
+  // （标题/压缩等无会话请求）、宠物说话全部经过这里，一个不漏。包装路由
+  // （modlens 等）的转发对由 meter 的 10s 指纹去重兜住。
   let meter = null
   const costTimers = []
   if (cfg.meter && appData) {
     const dataDir = join(appData, '小棉袄')
     try {
       meter = createMeter({ dataDir, prices: cfg.prices })
-      // 会话事件：assistant/message 自带 usage 五桶与 message.source.{provider,model}
-      ctx.on('session/event', (session, event) => {
-        try {
-          if (event?.type !== 'assistant/message') return
-          const src = event.data?.message?.source
-          if (!src?.provider || !src?.model) return
-          const usage = event.data?.usage
-          const b = bucketsFromUsage(usage)
-          if (!b) return
-          meter.bill({ sessionId: session?.id || '', provider: src.provider, model: src.model, buckets: b, at: event.time })
-        } catch { /* 计量失败不影响宿主 */ }
-      }, { global: true })
+      ctx.on('llm/stream', (options, next) => {
+        let out
+        try { out = next(options) } catch (e) { throw e }
+        const wrap = (src) => {
+          if (!src || typeof src[Symbol.asyncIterator] !== 'function') return src
+          return (async function* () {
+            for await (const chunk of src) {
+              if (chunk && chunk.type === 'usage') {
+                try {
+                  const b = bucketsFromUsage(chunk.usage)
+                  if (b) meter.bill({
+                    sessionId: String(options?.sessionId || ''),
+                    provider: options?.provider, model: options?.model,
+                    buckets: b, at: Date.now(),
+                  })
+                } catch { /* 计量失败不影响流 */ }
+              }
+              yield chunk
+            }
+          })()
+        }
+        return (out && typeof out.then === 'function') ? out.then(wrap) : wrap(out)
+      }, { global: true, prepend: true })
     } catch (e) {
       meter = null
       console.warn('[deskmate-bridge] meter 初始化失败:', e instanceof Error ? e.message : e)
