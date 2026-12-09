@@ -1,0 +1,4 @@
+- insert:
+    - id: deskmate-bridge
+      name: deskmate-bridge
+      config: {}
