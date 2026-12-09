@@ -1,0 +1,65 @@
+# deskmate-bridge
+
+English | [中文](#中文)
+
+A DeepSeek Harness plugin that connects DSH to the **Deskmate desktop pet**（小棉袄，a downloadable Windows desktop pet）.
+
+## What it does
+
+1. **Tool-activity awareness（L1）** — aggregates which tools the agent used into scene summaries (`code` / `docs` / `write`) and posts minutes to the pet over localhost. Only tool **names** and durations are read; tool parameters and conversation content never leave the host process.
+2. **Pet speech（Phase 3）** — exposes a localhost `POST /speak` endpoint (Bearer token, token file written to `%APPDATA%\小棉袄\plugin-bridge.json`). The pet posts facts + mood; this plugin calls the **host model** (`ctx.llm`, purpose-tagged) and returns one line of pet dialogue. Credentials stay inside DSH.
+3. **Pet lifecycle** — every 2 minutes: heartbeat + health check; if the pet's HTTP bridge is unreachable it re-launches the pet recorded in `bridge-token.json` (via `explorer.exe` on Windows). If the pet was never installed, it can bootstrap-install from a configured release URL and start it.
+4. **Fail-safe by contract** — every pet-facing call is best-effort and silent on failure. The plugin never blocks the DSH host or the agent loop.
+
+## Install
+
+In DSH (desktop or `dsh web`): **Plugins → Add plugin**, enter `deskmate-bridge`, install, enable.
+
+Then install the pet itself: <https://github.com/508729728qq/xiaomianao/releases/latest/download/xiaomianao-Setup-0.1.0.exe>
+（or let this plugin bootstrap-install it automatically on first launch.）
+
+## Configuration
+
+All keys optional（Config schema in the plugin settings page）:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `endpoint` | auto | Pet bridge address override |
+| `tokenPath` | auto | Path to `bridge-token.json` |
+| `defaultScene` | `code` | Scene for unrecognized tools |
+| `toolMap` | `{}` | Manual tool → scene overrides |
+| `minFlushMinutes` | `3` | Accumulated minutes before reporting |
+| `activeGapMs` | `300000` | Idle gap that resets the activity bucket |
+| `capPerCallMs` | `120000` | Max minutes counted per tool call |
+
+## Privacy
+
+- Reads tool **names only** — never arguments, results, or conversation text.
+- Speak requests contain pet state facts composed by the pet itself, not chat content.
+- The speak listener binds `127.0.0.1` with a random Bearer token; the token file sits in the pet's own data directory.
+
+## 中文
+
+把 DeepSeek Harness 接入桌面宠物「小棉袄」（独立 Windows 桌宠程序）的桥接插件：
+
+1. **工具活动感知（L1）**：只聚合「用了哪些工具、合计多少分钟」（code/docs/write 三类），上报给宠物切换上班/学习状态。不读取工具参数、结果或对话原文。
+2. **宠物说话（Phase 3）**：本机 `POST /speak` 接口（Bearer token）。宠物把「事实+情绪」发过来，本插件调用**宿主模型**生成一句台词返回——凭据不出宿主进程。
+3. **宠物保活**：每 2 分钟心跳巡检，宠物失联自动拉起；本机没装过宠物时可按配置的发布地址自举下载安装。
+4. **失败静默**：所有对宠物的调用都是尽力而为，绝不阻塞 DSH 宿主与 Agent 主链路。
+
+## 安装
+
+DSH 里：**插件 → 添加插件**，输入 `deskmate-bridge`，安装并启用。
+
+宠物本体下载：<https://github.com/508729728qq/xiaomianao/releases/latest/download/xiaomianao-Setup-0.1.0.exe>
+（也可以不手动装：插件首次启动会按默认发布地址自动下载安装。）
+
+## 隐私
+
+- 只读工具**名称**与时长，不碰参数、结果、对话原文。
+- speak 请求内容是宠物自己组织的事实与情绪，不含聊天记录。
+- speak 监听只绑 `127.0.0.1`，随机 Bearer token，token 文件放在宠物自己的数据目录。
+
+## License
+
+MIT
