@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "小棉袄桥接",
+    "description": "观察 DSH 工具活动（仅工具名与时长，不含参数与对话原文），通过本机 HTTP 喂给小棉袄桌宠的状态机。宠物未运行时静默待机。",
+    "detail": "docs/DETAIL.md"
+  }
+}
