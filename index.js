@@ -24,6 +24,7 @@ import { inflateRawSync } from 'node:zlib'
 import { createServer } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { spawn } from 'node:child_process'
+import { createMeter } from './meter.js'
 
 const CODE_TOOLS = new Set([
   'read', 'write', 'edit', 'glob', 'grep',
@@ -76,6 +77,24 @@ export const Config = Schema
       capPerCallMs: Schema.number()
         .min(10000).max(600000).step(1000).default(120000)
         .description('单次工具调用计入的时长上限（默认 2 分钟）'),
+      meter: Schema.boolean()
+        .default(true)
+        .description('统计会话用量与话费（多厂商多模型，推送到小棉袄展示）'),
+      prices: Schema.dict(Schema.object({
+        input: Schema.number().default(0).description('输入 元/1M tokens'),
+        output: Schema.number().default(0).description('输出 元/1M tokens'),
+        cacheRead: Schema.number().default(0).description('缓存读 元/1M tokens'),
+        cacheWrite: Schema.number().default(0).description('缓存写 元/1M tokens'),
+        reasoning: Schema.number().default(0).description('推理 元/1M tokens'),
+      }))
+        .default({})
+        .description('价格表：键为 provider/model、model 或 provider/*（元/1M）。未配置价格的模型只记 token 不计钱'),
+      costPushMs: Schema.number()
+        .min(15000).max(3600000).step(1000).default(60000)
+        .description('话费汇总推送给宠物的间隔（默认 60 秒）'),
+      costAlertYuan: Schema.number()
+        .min(0).max(1000).step(0.5).default(0)
+        .description('今日话费超过该金额时让宠物播报一次（0 = 关闭）'),
     })
   : undefined
 
@@ -87,11 +106,26 @@ const MIN = 60000
 const DESKMATE_SESSION = 'deskmate'
 const DESKMATE_PURPOSE = 'deskmate-bubble'
 
+/** llm 流的 usage 字段 → 计量五桶（兼容两种命名） */
+function bucketsFromUsage(u) {
+  if (!u) return null
+  const num = (x) => (Number.isFinite(Number(x)) ? Number(x) : 0)
+  const b = {
+    input: num(u.input ?? u.inputTokens ?? u.promptTokens),
+    output: num(u.output ?? u.outputTokens ?? u.completionTokens),
+    cacheRead: num(u.cacheRead ?? u.cacheReadTokens),
+    cacheWrite: num(u.cacheWrite ?? u.cacheWriteTokens),
+    reasoning: num(u.reasoning ?? u.reasoningTokens),
+  }
+  return BUCKETS_TOTAL(b) > 0 ? b : null
+}
+const BUCKETS_TOTAL = (b) => ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning'].reduce((s, k) => s + (b[k] || 0), 0)
+
 /**
  * 宿主 LLM 单次生成。只当传输管道：入参 system+user，出参纯文本。
  * 返回 {ok:true, text} 或 {ok:false, code, message}；绝不抛异常。
  */
-async function speakOnce(ctx, body, signal) {
+async function speakOnce(ctx, body, signal, meter) {
   const llm = ctx.llm
   if (!llm || typeof llm.stream !== 'function') {
     return { ok: false, code: 'LLM_UNAVAILABLE', message: '宿主 llm 服务不可用' }
@@ -175,6 +209,11 @@ async function speakOnce(ctx, body, signal) {
       message: finishReason?.kind === 'max-tokens' ? '输出达到上限' : '模型未返回文本',
     }
   }
+  // 说话这条路也是钱：自带调用的用量直接进计量（无会话，走 session/event 收不到）
+  try {
+    const b = bucketsFromUsage(usage)
+    if (meter && b) meter.bill({ sessionId: '', provider, model, buckets: b, at: Date.now() })
+  } catch { /* 计量失败不影响说话 */ }
   return {
     ok: true,
     text,
@@ -184,8 +223,8 @@ async function speakOnce(ctx, body, signal) {
   }
 }
 
-/** speak 监听：本机回环 + Bearer token，POST /speak、GET /health。 */
-function startSpeakServer(ctx, tokenPath) {
+/** speak 监听：本机回环 + Bearer token，POST /speak、GET /health、GET /meter。 */
+function startSpeakServer(ctx, tokenPath, meter) {
   const token = randomBytes(24).toString('hex')
   const srv = createServer((req, res) => {
     try {
@@ -193,6 +232,11 @@ function startSpeakServer(ctx, tokenPath) {
       if (auth !== `Bearer ${token}`) {
         res.writeHead(401, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: false, code: 'AUTH', message: 'token 不匹配' }))
+        return
+      }
+      if (req.method === 'GET' && req.url === '/meter' && meter) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, meter: meter.summary() }))
         return
       }
       if (req.method === 'GET' && req.url === '/health') {
@@ -227,7 +271,7 @@ function startSpeakServer(ctx, tokenPath) {
           res.end(JSON.stringify({ ok: false, code: 'BAD_JSON' }))
           return
         }
-        const result = await speakOnce(ctx, body, AbortSignal.timeout(45000))
+        const result = await speakOnce(ctx, body, AbortSignal.timeout(45000), meter)
         res.writeHead(result.ok ? 200 : 502, { 'content-type': 'application/json' })
         res.end(JSON.stringify(result))
       })
@@ -266,14 +310,17 @@ function startSpeakServer(ctx, tokenPath) {
 export const inject = ['agentDefaultModel', 'llm']
 
 export function apply(ctx, config) {
-  const cfg = {
-    endpoint: config?.endpoint || '',
+  const cfg = {    endpoint: config?.endpoint || '',
     tokenPath: config?.tokenPath || '',
     defaultScene: SCENES.includes(config?.defaultScene) ? config.defaultScene : 'code',
     toolMap: config?.toolMap || {},
     minFlushMinutes: clampNum(config?.minFlushMinutes, 1, 30, 3),
     activeGapMs: clampNum(config?.activeGapMs, 30000, 3600000, 300000),
     capPerCallMs: clampNum(config?.capPerCallMs, 10000, 600000, 120000),
+    meter: config?.meter !== false,
+    prices: config?.prices || {},
+    costPushMs: clampNum(config?.costPushMs, 15000, 3600000, 60000),
+    costAlertYuan: Math.max(0, Number(config?.costAlertYuan) || 0),
   }
 
   /** 当前累计桶：{ scene, minutes, lastAt }；null = 空闲 */
@@ -612,7 +659,81 @@ export function apply(ctx, config) {
   // Phase 3「嘴」：speak 监听（凭据目录 = %APPDATA%\小棉袄，与宠物共用）
   let speak = null
   const appData = process.env.APPDATA
-  if (appData) {
+
+  // ── 用量与话费：会话事件入账 → 汇总推给宠物 → 超额让宠物播报 ──
+  let meter = null
+  const costTimers = []
+  if (cfg.meter && appData) {
+    const dataDir = join(appData, '小棉袄')
+    try {
+      meter = createMeter({ dataDir, prices: cfg.prices })
+      // 会话事件：assistant/message 自带 usage 五桶与 message.source.{provider,model}
+      ctx.on('session/event', (session, event) => {
+        try {
+          if (event?.type !== 'assistant/message') return
+          const src = event.data?.message?.source
+          if (!src?.provider || !src?.model) return
+          const usage = event.data?.usage
+          const b = bucketsFromUsage(usage)
+          if (!b) return
+          meter.bill({ sessionId: session?.id || '', provider: src.provider, model: src.model, buckets: b, at: event.time })
+        } catch { /* 计量失败不影响宿主 */ }
+      }, { global: true })
+    } catch (e) {
+      meter = null
+      console.warn('[deskmate-bridge] meter 初始化失败:', e instanceof Error ? e.message : e)
+    }
+  }
+
+  /** 把话费汇总 POST 给宠物（/cost），带节流与静默失败 */
+  let costPushBusy = false
+  async function pushCostToPet() {
+    if (!meter || costPushBusy) return
+    const info = readBridgeInfo()
+    if (!info) return
+    costPushBusy = true
+    try {
+      await fetch(bridgeBase(info) + '/cost', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${info.token}` },
+        body: JSON.stringify(meter.summary()),
+        signal: AbortSignal.timeout(6000),
+      })
+    } catch { /* 宠物不在线：下个周期再推 */ }
+    finally { costPushBusy = false }
+  }
+
+  /** 今日话费超阈值 → 让宠物播报一次（每天最多一次） */
+  let costAlertDay = ''
+  async function maybeAlertCost() {
+    if (!meter || cfg.costAlertYuan <= 0) return
+    const s = meter.summary()
+    if (s.todayCost < cfg.costAlertYuan) return
+    const dk = s.today
+    if (costAlertDay === dk) return
+    costAlertDay = dk
+    const info = readBridgeInfo()
+    if (!info) return
+    const text = `今天话费已经 ${s.todayCost.toFixed(2)} 元啦，主人省着点用～`
+    try {
+      await fetch(bridgeBase(info) + '/say', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${info.token}` },
+        body: JSON.stringify({ text }),
+        signal: AbortSignal.timeout(6000),
+      })
+    } catch { /* 说不上就算了 */ }
+  }
+
+  if (meter && appData) {
+    const dataDir = join(appData, '小棉袄')
+    const startP = startSpeakServer(ctx, dataDir, meter)
+    speak = { promise: startP, srv: null }
+    startP.then((s) => { if (speak) speak.srv = s?.srv ?? null }).catch(() => {})
+    // 推送与告警循环：60s 默认；启动 15s 后先推一次
+    costTimers.push(setTimeout(() => { pushCostToPet().catch(() => {}) }, 15000))
+    costTimers.push(setInterval(() => { pushCostToPet().catch(() => {}); maybeAlertCost().catch(() => {}) }, cfg.costPushMs))
+  } else if (appData) {
     const dataDir = join(appData, '小棉袄')
     const startP = startSpeakServer(ctx, dataDir)
     speak = { promise: startP, srv: null }
@@ -622,6 +743,8 @@ export function apply(ctx, config) {
   return () => {
     clearInterval(timer)
     clearTimeout(bootTimer)
+    for (const t of costTimers) { clearTimeout(t); clearInterval(t) }
+    try { meter?.dispose() } catch { /* 计量卸载失败不影响宿主 */ }
     if (speak?.srv) {
       try { speak.srv.close() } catch { /* 卸载关闭失败不影响宿主 */ }
     } else if (speak) {
