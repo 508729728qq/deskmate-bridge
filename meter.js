@@ -75,13 +75,15 @@ export function createMeter({ dataDir, prices, log }) {
     timers.push(saveTimer)
   }
 
-  /** 价格表：用户配置优先，其次内置兜底。匹配：exact → 裸 model → provider/* */
+  /** 价格表：用户配置优先，其次内置兜底。匹配：exact → 裸 model → provider/* → deepseek 族别名 */
   function priceOf(provider, model) {
     const p = normKey(provider), m = String(model ?? '').trim()
     const table = Object.assign({}, PRICE_DEFAULTS, prices || {})
     const lower = {}
     for (const [k, v] of Object.entries(table)) lower[k.toLowerCase()] = v
-    for (const k of [`${p}/${m}`, m, `${p}/*`]) {
+    // deepseek-account / deepseek-official / 空厂商 都归到官方价族（键写 deepseek/model）
+    const fam = DEEPSEEK_PROVIDERS.has(p) ? [`deepseek/${m}`, 'deepseek/*'] : []
+    for (const k of [`${p}/${m}`, m, `${p}/*`, ...fam]) {
       const v = lower[k.toLowerCase()]
       if (v && Number.isFinite(Number(v.output))) return v
     }
