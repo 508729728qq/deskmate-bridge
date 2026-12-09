@@ -12,10 +12,33 @@
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 
-/** 内置兜底价（元/1M tokens）。以官方公示为准，可在设置里覆盖。 */
+/**
+ * 内置兜底价（CNY/1M tokens，按官方 USD 价 × usdCny 汇率折算，可在设置里覆盖）。
+ * 官方来源：https://api-docs.deepseek.com/quick_start/pricing（2026-12 抓取）
+ *   deepseek-flash：谷 输入$0.15 / 输出$0.6 / 缓存读$0.003；峰（=2×谷）$0.3 / $1.2 / $0.006
+ *   deepseek-v4-pro：谷 $0.66 / $1.98 / $0.022；峰 $1.32 / $3.96 / $0.044
+ * 峰时：UTC 01:00–04:00、06:00–10:00，周一至周五（法定节假日除外）；其余谷价（半价）。
+ */
 const PRICE_DEFAULTS = {
-  'deepseek/deepseek-chat': { input: 2, output: 8, cacheRead: 0.5, cacheWrite: 0, reasoning: 0 },
-  'deepseek/deepseek-reasoner': { input: 4, output: 16, cacheRead: 0.5, cacheWrite: 0, reasoning: 0 },
+  'deepseek/deepseek-flash': {
+    input: 1.08, output: 4.32, cacheRead: 0.0216, cacheWrite: 0, reasoning: 0,   // 谷 = $0.15/0.6/0.003 × 7.2
+    peak: { input: 2.16, output: 8.64, cacheRead: 0.0432, cacheWrite: 0, reasoning: 0 },  // 峰
+  },
+  'deepseek/deepseek-v4-pro': {
+    input: 4.752, output: 14.256, cacheRead: 0.1584, cacheWrite: 0, reasoning: 0,  // 谷
+    peak: { input: 9.504, output: 28.512, cacheRead: 0.3168, cacheWrite: 0, reasoning: 0 },  // 峰
+  },
+}
+
+/** DeepSeek 官方峰谷判定（谷价模型也适用于 deepseek-account / 空厂商）。法定节假日按谷计的列表未内置。 */
+const DEEPSEEK_PROVIDERS = new Set(['deepseek', 'deepseek-account', 'deepseek-official', ''])
+const PEAK_UTC = [{ start: 1, end: 4 }, { start: 6, end: 10 }]
+function isDeepseekPeak(atMs) {
+  const d = new Date(atMs)
+  const day = d.getUTCDay()
+  if (day === 0 || day === 6) return false // 周末全天谷价
+  const hour = d.getUTCHours() + d.getUTCMinutes() / 60
+  return PEAK_UTC.some((w) => hour >= w.start && hour < w.end)
 }
 
 const BUCKETS = ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning']
@@ -65,10 +88,15 @@ export function createMeter({ dataDir, prices, log }) {
     return null
   }
 
-  function costOf(buckets, price) {
+  function costOf(buckets, price, provider, atMs) {
     if (!price) return null
+    // DeepSeek 峰谷：调用时刻在峰时窗口 → 用 entry.peak 价；谷时 → 基础价
+    let rate = price
+    if (price.peak && DEEPSEEK_PROVIDERS.has(normKey(provider))) {
+      rate = isDeepseekPeak(atMs) ? price.peak : price
+    }
     let sum = 0
-    for (const k of BUCKETS) sum += ((Number(buckets[k]) || 0) / 1e6) * (Number(price[k]) || 0)
+    for (const k of BUCKETS) sum += ((Number(buckets[k]) || 0) / 1e6) * (Number(rate[k]) || 0)
     return Math.round(sum * 10000) / 10000
   }
 
@@ -96,7 +124,7 @@ export function createMeter({ dataDir, prices, log }) {
     const prov = normKey(provider) || 'unknown'
     const key = `${prov}/${String(model || 'unknown')}`
     const price = priceOf(prov, model)
-    const cost = costOf(b, price)
+    const cost = costOf(b, price, prov, t)
     const dk = dayKey(t)
     const day = days[dk] || (days[dk] = { calls: 0, tokens: 0, cost: 0, unpriced: [], sources: {} })
     day.calls += 1
@@ -134,7 +162,7 @@ export function createMeter({ dataDir, prices, log }) {
       todayCalls: today.calls, todayTokens: today.tokens, todayCost: today.cost,
       unpriced: today.unpriced || [],
       monthCost: Math.round(monthCost * 10000) / 10000, monthCalls, monthTokens,
-      rows, days: dayList, lastUpdate: Date.now(),
+      rows, days: dayList, currency: 'CNY', lastUpdate: Date.now(),
     }
   }
 
@@ -145,7 +173,9 @@ export function createMeter({ dataDir, prices, log }) {
     saveSoon()
   }
   prune()
-  timers.push(setInterval(prune, 6 * 3600e3))
+  const pruneTimer = setInterval(prune, 6 * 3600e3)
+  if (pruneTimer.unref) pruneTimer.unref()
+  timers.push(pruneTimer)
 
   function dispose() { for (const t of timers) clearInterval(t); clearTimeout(saveTimer); atomicWriteJson(ledgerFile, { version: 1, days }) }
 
