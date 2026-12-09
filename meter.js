@@ -42,7 +42,6 @@ export function createMeter({ dataDir, prices, log }) {
   const ledgerFile = join(dataDir, 'usage-ledger.json')
   const saved = loadJson(ledgerFile) || {}
   const days = saved.days && typeof saved.days === 'object' ? saved.days : {}
-  const daysMap = days // summary() 里引用同一个账本
   const seen = new Map() // sessionId → Map(fingerprint → ts)
   let saveTimer = null
   const timers = []
@@ -124,18 +123,18 @@ export function createMeter({ dataDir, prices, log }) {
     const rows = Object.entries(today.sources || {})
       .map(([k, v]) => ({ source: k, calls: v.calls, tokens: v.tokens, cost: v.cost }))
       .sort((a, b) => (b.cost - a.cost) || (b.tokens - a.tokens))
-    // 最近 14 天账本（费用仪表盘用）
-    const days = Object.keys(daysMap)
+    // 最近 14 天账本（费用仪表盘用）；注意不能叫 days——外层 days 是账本本体（TDZ）
+    const dayList = Object.keys(days)
       .sort()
       .reverse()
       .slice(0, 14)
-      .map((k) => ({ date: k, calls: daysMap[k].calls || 0, tokens: daysMap[k].tokens || 0, cost: daysMap[k].cost || 0 }))
+      .map((k) => ({ date: k, calls: days[k].calls || 0, tokens: days[k].tokens || 0, cost: days[k].cost || 0 }))
     return {
       schema: 'deskmate/meter/v1', today: dk,
       todayCalls: today.calls, todayTokens: today.tokens, todayCost: today.cost,
       unpriced: today.unpriced || [],
       monthCost: Math.round(monthCost * 10000) / 10000, monthCalls, monthTokens,
-      rows, days, lastUpdate: Date.now(),
+      rows, days: dayList, lastUpdate: Date.now(),
     }
   }
 
