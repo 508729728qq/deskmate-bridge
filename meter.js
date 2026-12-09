@@ -28,6 +28,12 @@ const PRICE_DEFAULTS = {
     input: 4.752, output: 14.256, cacheRead: 0.1584, cacheWrite: 0, reasoning: 0,  // 谷
     peak: { input: 9.504, output: 28.512, cacheRead: 0.3168, cacheWrite: 0, reasoning: 0 },  // 峰
   },
+  // z.ai（智谱）官方价：https://docs.z.ai/guides/overview/pricing（2026-12 抓取，USD×7.2）
+  // GLM-5.3-Flash: 输入 $0.15 / 缓存读 $0.03 / 输出 $0.50（无峰谷）
+  'zai/glm-5.3-flash': { input: 1.08, output: 3.6, cacheRead: 0.216, cacheWrite: 0, reasoning: 0 },
+  'zai/glm-5.3-flashx': { input: 2.664, output: 9, cacheRead: 0.54, cacheWrite: 0, reasoning: 0 },
+  'zai/glm-5.3': { input: 10.08, output: 31.68, cacheRead: 1.872, cacheWrite: 0, reasoning: 0 },
+  'zai/glm-5.4': { input: 10.08, output: 31.68, cacheRead: 1.872, cacheWrite: 0, reasoning: 0 },
 }
 
 /** DeepSeek 官方峰谷判定（谷价模型也适用于 deepseek-account / 空厂商）。法定节假日按谷计的列表未内置。 */
@@ -131,9 +137,11 @@ export function createMeter({ dataDir, prices, log }) {
     const day = days[dk] || (days[dk] = { calls: 0, tokens: 0, cost: 0, unpriced: [], sources: {} })
     day.calls += 1
     day.tokens += total
-    const s = day.sources[key] || (day.sources[key] = { calls: 0, tokens: 0, cost: 0 })
+    const s = day.sources[key] || (day.sources[key] = { calls: 0, tokens: 0, cost: 0, priced: false, b: {} })
     s.calls += 1; s.tokens += total
+    for (const k of BUCKETS) s.b[k] = (s.b[k] || 0) + b[k]
     if (cost !== null) {
+      s.priced = true
       day.cost = Math.round((day.cost + cost) * 10000) / 10000
       s.cost = Math.round((s.cost + cost) * 10000) / 10000
     } else if (!day.unpriced.includes(key)) day.unpriced.push(key)
@@ -150,20 +158,52 @@ export function createMeter({ dataDir, prices, log }) {
       if (!k.startsWith(mk)) continue
       monthCost += d.cost || 0; monthCalls += d.calls || 0; monthTokens += d.tokens || 0
     }
-    const rows = Object.entries(today.sources || {})
-      .map(([k, v]) => ({ source: k, calls: v.calls, tokens: v.tokens, cost: v.cost }))
-      .sort((a, b) => (b.cost - a.cost) || (b.tokens - a.tokens))
+    // 逐源行：已计价用累计费用；当时未计价但现在配了价格的（如后补价表），
+    // 按该源累计的五桶用量补算（平价模型精确；峰谷模型用当前相位近似）。
+    const rows = Object.entries(today.sources || {}).map(([k, v]) => {
+      if (v.priced || Number(v.cost) > 0) return { source: k, calls: v.calls, tokens: v.tokens, cost: v.cost } // 已计价（含旧账本格式）
+      const slash = k.indexOf('/')
+      const prov = slash > 0 ? k.slice(0, slash) : k
+      const model = slash > 0 ? k.slice(slash + 1) : ''
+      const price = priceOf(prov, model)
+      if (price && v.b) {
+        const c = costOf(v.b, price, prov, now)
+        if (c !== null) return { source: k, calls: v.calls, tokens: v.tokens, cost: c, repriced: true }
+      }
+      return { source: k, calls: v.calls, tokens: v.tokens, cost: null }
+    }).sort((a, b) => ((b.cost || 0) - (a.cost || 0)) || (b.tokens - a.tokens))
+    // 补算出的费用也要进今日/本月合计
+    let repricedExtra = 0
+    for (const r of rows) if (r.repriced) repricedExtra += r.cost
+    const todayCost = Math.round((today.cost + repricedExtra) * 10000) / 10000
+    monthCost = Math.round((monthCost + repricedExtra) * 10000) / 10000
     // 最近 14 天账本（费用仪表盘用）；注意不能叫 days——外层 days 是账本本体（TDZ）
     const dayList = Object.keys(days)
       .sort()
       .reverse()
       .slice(0, 14)
-      .map((k) => ({ date: k, calls: days[k].calls || 0, tokens: days[k].tokens || 0, cost: days[k].cost || 0 }))
+      .map((k) => {
+        const d = days[k]
+        // 逐日费用同样处理「后补价格」：未计入的源按累计五桶补算
+        let extra = 0
+        for (const [src, v] of Object.entries(d.sources || {})) {
+          if (v.priced) continue
+          const slash = src.indexOf('/')
+          const prov = slash > 0 ? src.slice(0, slash) : src
+          const model = slash > 0 ? src.slice(slash + 1) : ''
+          const price = priceOf(prov, model)
+          if (price && v.b) {
+            const c = costOf(v.b, price, prov, now)
+            if (c !== null) extra += c
+          }
+        }
+        return { date: k, calls: d.calls || 0, tokens: d.tokens || 0, cost: Math.round(((d.cost || 0) + extra) * 10000) / 10000 }
+      })
     return {
       schema: 'deskmate/meter/v1', today: dk,
-      todayCalls: today.calls, todayTokens: today.tokens, todayCost: today.cost,
-      unpriced: today.unpriced || [],
-      monthCost: Math.round(monthCost * 10000) / 10000, monthCalls, monthTokens,
+      todayCalls: today.calls, todayTokens: today.tokens, todayCost,
+      unpriced: (today.unpriced || []).filter((k) => !priceOf(k.split('/')[0], k.split('/').slice(1).join('/'))),
+      monthCost, monthCalls, monthTokens,
       rows, days: dayList, currency: 'CNY', lastUpdate: Date.now(),
     }
   }
