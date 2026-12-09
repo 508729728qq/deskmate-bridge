@@ -1,0 +1,32 @@
+{
+  "name": "deskmate-bridge",
+  "version": "0.1.0",
+  "description": "Bridges DeepSeek Harness to the Deskmate desktop pet (Xiaomian'ao): reports tool-activity summaries (tool names and durations only), speaks pet lines through the host model, and auto-launches the pet when it goes offline.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.png"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale",
+    "icon.png",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "schemastery": "^3.9.0"
+  },
+  "engines": {
+    "dsh": ">=0.1.5"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
