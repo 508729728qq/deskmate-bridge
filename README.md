@@ -9,7 +9,8 @@ A DeepSeek Harness plugin that connects DSH to the **Deskmate desktop pet**（�
 1. **Tool-activity awareness（L1）** — aggregates which tools the agent used into scene summaries (`code` / `docs` / `write`) and posts minutes to the pet over localhost. Only tool **names** and durations are read; tool parameters and conversation content never leave the host process.
 2. **Pet speech（Phase 3）** — exposes a localhost `POST /speak` endpoint (Bearer token, token file written to `%APPDATA%\小棉袄\plugin-bridge.json`). The pet posts facts + mood; this plugin calls the **host model** (`ctx.llm`, purpose-tagged) and returns one line of pet dialogue. Credentials stay inside DSH.
 3. **Pet lifecycle** — every 2 minutes: heartbeat + health check; if the pet's HTTP bridge is unreachable it re-launches the pet recorded in `bridge-token.json` (via `explorer.exe` on Windows). If the pet was never installed, it can bootstrap-install from a configured release URL and start it.
-4. **Fail-safe by contract** — every pet-facing call is best-effort and silent on failure. The plugin never blocks the DSH host or the agent loop.
+4. **Usage & cost meter** — counts per-call token usage (input / output / cache-read / cache-write / reasoning) across **all providers and models** from session events plus the pet's own speak calls, prices them with an editable per-1M-token price table (`provider/model` exact → model → `provider/*`), and pushes a daily/monthly summary to the pet's settings panel. Unpriced models count tokens without cost and are listed so you know what to add. Optional daily-cost alert spoken by the pet (`costAlertYuan`).
+5. **Fail-safe by contract** — every pet-facing call is best-effort and silent on failure. The plugin never blocks the DSH host or the agent loop.
 
 ## Install
 
@@ -31,6 +32,10 @@ All keys optional（Config schema in the plugin settings page）:
 | `minFlushMinutes` | `3` | Accumulated minutes before reporting |
 | `activeGapMs` | `300000` | Idle gap that resets the activity bucket |
 | `capPerCallMs` | `120000` | Max minutes counted per tool call |
+| `meter` | `true` | Enable usage & cost metering |
+| `prices` | `{}` | Price table, 元/1M tokens. Keys: `provider/model`, bare `model`, or `provider/*`. Values: `{input, output, cacheRead, cacheWrite, reasoning}` |
+| `costPushMs` | `60000` | How often the cost summary is pushed to the pet |
+| `costAlertYuan` | `0` | When today's cost crosses this, the pet says it once（0 = off） |
 
 ## Privacy
 
@@ -45,7 +50,8 @@ All keys optional（Config schema in the plugin settings page）:
 1. **工具活动感知（L1）**：只聚合「用了哪些工具、合计多少分钟」（code/docs/write 三类），上报给宠物切换上班/学习状态。不读取工具参数、结果或对话原文。
 2. **宠物说话（Phase 3）**：本机 `POST /speak` 接口（Bearer token）。宠物把「事实+情绪」发过来，本插件调用**宿主模型**生成一句台词返回——凭据不出宿主进程。
 3. **宠物保活**：每 2 分钟心跳巡检，宠物失联自动拉起；本机没装过宠物时可按配置的发布地址自举下载安装。
-4. **失败静默**：所有对宠物的调用都是尽力而为，绝不阻塞 DSH 宿主与 Agent 主链路。
+4. **用量与话费**：统计每次调用的 token 用量（输入/输出/缓存读/缓存写/推理），覆盖**所有厂商与模型**（会话事件 + 宠物说话调用），按可编辑的「每百万 token 单价」计价，把今日/本月汇总推送到小棉袄设置面板。未配置价格的模型只记 token 并列出名字提醒你补价；可设每日话费播报阈值（`costAlertYuan`）。
+5. **失败静默**：所有对宠物的调用都是尽力而为，绝不阻塞 DSH 宿主与 Agent 主链路。
 
 ## 安装
 
