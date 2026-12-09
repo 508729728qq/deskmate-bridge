@@ -526,7 +526,7 @@ export function apply(ctx, config) {
   }
 
   // 默认发布地址（写在插件里的兜底）：用户只装插件、本机又没有宠物时，从这里下载完整包
-  const DEFAULT_PET_URL = 'https://github.com/508729728qq/xiaomianao/releases/latest/download/xiaomianao-0.1.0-win.zip'
+  const DEFAULT_PET_URL = 'https://github.com/508729728qq/xiaomianao/releases/latest/download/xiaomianao-0.2.0-win.zip'
 
   async function ensurePetInstalled() {
     const dir = petInstallDir()
