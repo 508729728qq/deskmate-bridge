@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Deskmate bridge",
+    "description": "Watches DSH tool activity (tool names and durations only) and feeds the local Deskmate pet's state machine over localhost HTTP. No conversation content leaves the host process.",
+    "detail": "docs/DETAIL.md"
+  }
+}
