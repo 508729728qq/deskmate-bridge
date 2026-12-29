@@ -1,8 +1,9 @@
 {
   "name": "deskmate-bridge",
-  "version": "0.3.3",
-  "description": "Bridges DeepSeek Harness to the Deskmate desktop pet (Xiaomian'ao): reports tool-activity summaries (tool names and durations only), speaks pet lines through the host model, and auto-launches the pet when it goes offline.",
+  "version": "0.4.0",
+  "description": "Bridges DeepSeek Harness to the Deskmate desktop pet (Xiaomian'ao): tool-activity summaries, host-model speech, host voice-input ASR and agent Q&A, usage/cost metering, and pet auto-launch.",
   "license": "MIT",
+  "keywords": ["deepseek-harness", "dsh", "dsh-plugin", "desktop-pet", "tts", "voice", "usage-meter"],
   "type": "module",
   "main": "./index.js",
   "exports": {

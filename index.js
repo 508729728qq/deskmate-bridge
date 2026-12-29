@@ -125,6 +125,250 @@ const BUCKETS_TOTAL = (b) => ['input', 'output', 'cacheRead', 'cacheWrite', 'rea
  * 宿主 LLM 单次生成。只当传输管道：入参 system+user，出参纯文本。
  * 返回 {ok:true, text} 或 {ok:false, code, message}；绝不抛异常。
  */
+/* ================= 「小艺」P0：语音指令通道 =================
+ * 耳朵：ctx.speechToText（dsh-experimental-voice-input-bundle，本地 SenseVoice）
+ * 大脑+手：ctx.agents（dsh-agent）→ 宠物专属会话 followup 注入 → whenIdle 取回答
+ * 嘴：宠物侧已有 Edge TTS；本模块只负责「听到什么 → 交给谁 → 说了什么」
+ * 安全：只监听 127.0.0.1 + Bearer token；高危工具仍受 DSH permission/approval 约束
+ */
+const PET_SESSION_PREFIX = 'deskmate-voice3-'
+
+function speechOf(ctx) {
+  try { return ctx.get('speechToText') || null } catch { return null }
+}
+
+function voiceStatus(ctx) {
+  const st = speechOf(ctx)
+  if (!st) return { ok: false, code: 'NO_ASR', message: '语音输入包未启用（插件管理里启用 Voice Input）' }
+  try {
+    const snap = st.snapshot()
+    return {
+      ok: true,
+      providers: (snap.providers || []).map((p) => ({
+        id: p.id, name: p.name, phase: p.preparation ? p.preparation.phase : 'ready', languages: p.languages,
+      })),
+      selection: snap.selection,
+    }
+  } catch (e) {
+    return { ok: false, code: 'NO_ASR', message: String(e && e.message || e) }
+  }
+}
+
+async function voicePrepare(ctx, body) {
+  const st = speechOf(ctx)
+  if (!st) return { ok: false, code: 'NO_ASR', message: '语音输入包未启用' }
+  const snap = st.snapshot()
+  const id = String(body.providerId || snap.selection.providerId || 'sensevoice-local')
+  st.prepare(id) // 下载并加载模型（幂等：正在跑就加入）
+  return { ok: true, providerId: id, phase: (st.snapshot().providers.find((p) => p.id === id)?.preparation || {}).phase }
+}
+
+async function voiceAsr(ctx, body) {
+  const st = speechOf(ctx)
+  if (!st) return { ok: false, code: 'NO_ASR', message: '语音输入包未启用' }
+  const snap = st.snapshot()
+  const providerId = String(body.providerId || snap.selection.providerId || 'sensevoice-local')
+  const prov = snap.providers.find((p) => p.id === providerId)
+  if (!prov) return { ok: false, code: 'NO_PROVIDER', message: '未注册识别器：' + providerId }
+  const phase = prov.preparation ? prov.preparation.phase : 'ready'
+  if (phase !== 'ready' && phase !== 'standby') {
+    st.prepare(providerId) // 首次使用：触发准备，让宠物先说「我在醒一醒」
+    return { ok: false, code: 'PREPARING', phase, message: '识别模型准备中' }
+  }
+  const wav = Buffer.from(String(body.wav || ''), 'base64')
+  if (wav.length < 100) return { ok: false, code: 'BAD_AUDIO', message: '音频为空' }
+  const language = String(body.language || snap.selection.language || 'zh')
+  const spec = st.resolve({ audio: new Uint8Array(wav), providerId, language })
+  const t = await st.transcribe(spec, AbortSignal.timeout(30000))
+  return { ok: true, text: String(t.text || ''), audioSeconds: t.audioSeconds, inferenceSeconds: t.inferenceSeconds }
+}
+
+/** 从一条 assistant/message 事件里取纯文本 */
+function textOfEvent(ev) {
+  try {
+    const msg = ev?.data?.message || ev?.message || ev?.data
+    const parts = msg?.content
+    if (Array.isArray(parts)) {
+      return parts.filter((p) => p && p.type === 'text' && typeof p.text === 'string').map((p) => p.text).join('\n').trim()
+    }
+    if (typeof msg?.text === 'string') return msg.text.trim()
+  } catch { /* 忽略 */ }
+  return ''
+}
+
+/** 找到（或创建）宠物专属会话 */
+async function petAgent(ctx, opts) {
+  const agents = (() => { try { return ctx.get('agents') || null } catch { return null } })()
+  if (!agents) return { error: { ok: false, code: 'NO_AGENT', message: 'agent 服务不可用' } }
+  const wantProvider = String(opts?.provider || '')
+  const wantModel = String(opts?.model || '')
+  const list = typeof agents.list === 'function' ? agents.list() : []
+  // 清理旧版本遗留的宠物会话（避免用户在会话列表里看到一堆重复的）
+  for (const a of list) {
+    const id = String(a?.session?.id || a?.sessionId || '')
+    if (/^deskmate-voice/.test(id) && !id.startsWith(PET_SESSION_PREFIX)) {
+      try { await a.dispose?.() } catch { /* 忽略 */ }
+    }
+  }
+  for (const a of list) {
+    const id = String(a?.session?.id || a?.sessionId || '')
+    if (!id.startsWith(PET_SESSION_PREFIX)) continue
+    const ap = String(a?.agent?.options?.provider || '')
+    if (wantProvider && ap !== wantProvider) continue // 换了厂商就开新会话，避免沿用坏路由
+    return { handle: a, created: false }
+  }
+  const sel = (() => { try { return ctx.agentDefaultModel?.currentSelection?.() || {} } catch { return {} } })()
+  // 候选模型：宿主默认选择 → 常见可用组合（逐个试，创建失败就下一个）
+  const candidates = []
+  if (wantProvider && wantModel) candidates.push({ provider: wantProvider, model: wantModel })
+  else if (sel.provider && sel.model) candidates.push({ provider: sel.provider, model: sel.model })
+  if (!wantProvider) {
+    for (const c of [['zai', 'glm-5.3-flash'], ['deepseek-official', 'deepseek-flash']]) {
+      if (!candidates.some((x) => x.provider === c[0] && x.model === c[1])) candidates.push({ provider: c[0], model: c[1] })
+    }
+  }
+  if (!candidates.length) return { error: { ok: false, code: 'NO_MODEL', message: '宿主未配置默认模型' } }
+  const tagOf = (p) => String(p).replace(/[^\w-]+/g, '-')
+  const presets = (() => { try { return ctx.get('agentPresets') || null } catch { return null } })()
+  const setup = presets && typeof presets.mount === 'function'
+    ? async (agentCtx) => { await presets.mount(agentCtx, 'standard') } // 挂标准预设：pwsh/文件/搜索全套
+    : undefined
+  let lastError = null
+  for (const cand of candidates) {
+    try {
+      const handle = await agents.create({
+        sessionId: PET_SESSION_PREFIX + tagOf(cand.provider) + '-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
+        meta: { cwd: process.cwd(), agentPreset: 'standard' },
+        agentOptions: { provider: cand.provider, model: cand.model },
+        setup,
+      })
+      return { handle, created: true }
+    } catch (e) {
+      lastError = String(e && e.message || e)
+    }
+  }
+  return { error: { ok: false, code: 'CREATE_FAILED', message: lastError || '创建宠物会话失败' } }
+}
+
+function sessionEvents(session) {
+  try {
+    if (!session) return []
+    // 优先读 session.log（数组形态，实测事件在这里）
+    const log = session.log
+    if (log) {
+      const n = Number(log.length)
+      if (Number.isFinite(n) && n > 0) {
+        const out = []
+        for (let i = 0; i < n; i++) { const ev = log[i]; if (ev) out.push(ev) }
+        if (out.length) return out
+      }
+      if (typeof log.entries === 'function') {
+        const a = log.entries()
+        if (Array.isArray(a) && a.length) return a
+      }
+    }
+    if (typeof session.eventsSnapshot === 'function') return session.eventsSnapshot() || []
+    if (Array.isArray(session.eventsSnapshot)) return session.eventsSnapshot
+    if (Array.isArray(session.events)) return session.events
+  } catch { /* 忽略 */ }
+  return []
+}
+
+/** 诊断：宠物会话的事件结构（开发期用） */
+async function agentDiag(ctx) {
+  const { handle, error, created } = await petAgent(ctx)
+  if (error) return error
+  const agent = handle.agent || handle
+  const session = agent.session
+  const events = sessionEvents(session)
+  const tails = events.slice(-8).map((ev) => {
+    const o = { type: ev && ev.type }
+    try { o.dataKeys = ev && ev.data && typeof ev.data === 'object' ? Object.keys(ev.data).slice(0, 10) : null } catch { }
+    try { o.msgKeys = ev?.data?.message && typeof ev.data.message === 'object' ? Object.keys(ev.data.message).slice(0, 10) : null } catch { }
+    try { o.text = textOfEvent(ev).slice(0, 80) } catch { }
+    return o
+  })
+  return {
+    ok: true, created,
+    sessionId: String(session?.id || ''),
+    eventCount: events.length,
+    tails,
+  }
+}
+
+/** 探针 v2：看会话日志尾部与重试原因 */
+async function agentProbe(ctx) {
+  const { handle, error } = await petAgent(ctx)
+  if (error) return error
+  const agent = handle.agent || handle
+  const session = agent.session
+  const sid = String(session?.id || '')
+  const notes = []
+  const offs = []
+  const onEv = (a, b) => {
+    try {
+      const ev = b || a
+      const t = ev && ev.type
+      if (t === 'llm/retry' || t === 'llm/retry-started' || t === 'turn/end' || t === 'assistant/message') {
+        notes.push({ type: t, data: JSON.parse(JSON.stringify(ev.data || {}).slice(0, 700)) })
+      }
+    } catch { /* 忽略 */ }
+  }
+  for (const name of ['llm/retry', 'assistant/message', 'turn/end', 'agent/error']) {
+    try { offs.push(ctx.on(name, onEv, { global: true })) } catch { /* 无此事件 */ }
+  }
+  try {
+    await agent.followup({ content: [{ type: 'text', text: '只回答两个字：收到' }], source: { kind: 'deskmate-voice' } })
+    const idle = typeof agent.whenIdle === 'function' ? agent.whenIdle() : null
+    if (idle) await Promise.race([idle, new Promise((r) => setTimeout(r, 60000))])
+    await new Promise((r) => setTimeout(r, 1200))
+  } finally {
+    for (const off of offs) { try { off() } catch { /* 忽略 */ } }
+  }
+  // 会话日志（数组形态）尾部
+  const tail = []
+  try {
+    const log = session.log
+    const n = Number(log && log.length)
+    if (Number.isFinite(n) && n > 0) {
+      for (let i = Math.max(0, n - 12); i < n; i++) {
+        const ev = log[i]
+        const o = { type: ev && ev.type }
+        if (ev && ev.type === 'assistant/message') o.text = textOfEvent(ev).slice(0, 120)
+        if (ev && /retry|error|attempt/.test(String(ev.type))) {
+          try { o.data = JSON.parse(JSON.stringify(ev.data || {})).slice ? JSON.stringify(ev.data).slice(0, 400) : undefined } catch { }
+        }
+        tail.push(o)
+      }
+    }
+  } catch { /* 忽略 */ }
+  return { ok: true, sessionId: sid, notes, logLength: Number(session.log && session.log.length) || null, tail }
+}
+
+/** 把一句话注入宠物会话，等它干完活，返回最后一句回答 */
+async function askPetAgent(ctx, body) {
+  const text = String(body.text || '').trim().slice(0, 800)
+  if (!text) return { ok: false, code: 'BAD_REQUEST', message: 'text 不能为空' }
+  const { handle, error, created } = await petAgent(ctx, body)
+  if (error) return error
+  const agent = handle.agent || handle
+  const session = agent.session
+  const before = sessionEvents(session).length
+  await agent.followup({ content: [{ type: 'text', text }], source: { kind: 'deskmate-voice' } })
+  const idle = typeof agent.whenIdle === 'function' ? agent.whenIdle() : null
+  if (idle) await Promise.race([idle, new Promise((r) => setTimeout(r, Number(body.timeoutMs) || 120000))])
+  const events = sessionEvents(session)
+  let reply = ''
+  for (let i = events.length - 1; i >= before; i--) {
+    const ev = events[i]
+    if (ev && ev.type === 'assistant/message') {
+      const t = textOfEvent(ev)
+      if (t) { reply = t; break }
+    }
+  }
+  return { ok: true, text: reply, sessionId: String(session?.id || ''), created }
+}
+
 async function speakOnce(ctx, body, signal, meter) {
   const llm = ctx.llm
   if (!llm || typeof llm.stream !== 'function') {
@@ -242,6 +486,72 @@ function startSpeakServer(ctx, tokenPath, meter) {
         } catch { hasModel = false }
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true, hasModel, pid: process.pid }))
+        return
+      }
+      // ---- 「小艺」P0：语音状态 / 准备 / 识别 / 指令 ----
+      if (req.method === 'GET' && req.url === '/voice/status') {
+        const out = voiceStatus(ctx)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(out))
+        return
+      }
+      if (req.method === 'GET' && req.url === '/voice/diag') {
+        const out = (() => {
+          const sel = (() => { try { return ctx.agentDefaultModel?.currentSelection?.() || null } catch (e) { return { err: String(e && e.message || e) } } })()
+          const agents = (() => { try { return ctx.get('agents') ? 'ok' : null } catch { return null } })()
+          const presets = (() => { try { return ctx.get('agentPresets') ? 'ok' : null } catch { return null } })()
+          const st = speechOf(ctx)
+          return { ok: true, pid: process.pid, selection: sel, agents, presets, asr: st ? 'ok' : null }
+        })()
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(out))
+        return
+      }
+      if (req.method === 'GET' && req.url === '/agent/diag') {
+        agentDiag(ctx).then((out) => {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(out))
+        }).catch((e) => {
+          res.writeHead(502, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, message: String(e && e.message || e) }))
+        })
+        return
+      }
+      if (req.method === 'GET' && req.url === '/agent/probe') {
+        agentProbe(ctx).then((out) => {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(out))
+        }).catch((e) => {
+          res.writeHead(502, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, message: String(e && e.message || e) }))
+        })
+        return
+      }
+      if (req.method === 'POST' && (req.url === '/voice/prepare' || req.url === '/voice/asr' || req.url === '/ask')) {
+        const chunks = []
+        let overflow = false
+        req.on('data', (d) => {
+          chunks.push(d)
+          if (chunks.reduce((n, b) => n + b.length, 0) > 8 * 1024 * 1024) { overflow = true; req.destroy() }
+        })
+        req.on('end', async () => {
+          if (overflow) return
+          let body = {}
+          try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { body = {} }
+          try {
+            let out
+            if (req.url === '/voice/prepare') out = await voicePrepare(ctx, body)
+            else if (req.url === '/voice/asr') out = await voiceAsr(ctx, body)
+            else if (req.url === '/ask') out = await askPetAgent(ctx, body)
+            else out = { ok: true }
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify(out))
+          } catch (e) {
+            res.writeHead(502, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, code: 'VOICE_FAILED', message: String(e && e.message || e) }))
+          }
+        })
+        req.on('error', () => { /* 断开 */ })
         return
       }
       if (req.method !== 'POST' || req.url !== '/speak') {
@@ -766,3 +1076,4 @@ export function apply(ctx, config) {
     }
   }
 }
+
